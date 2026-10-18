@@ -146,6 +146,41 @@ paths:
                   - $ref: "#/components/schemas/HealthStatus"
                   - $ref: "#/components/schemas/HealthErrorStatus"
 
+  /api/ingestion/checkpoints:
+    get:
+      summary: Get ingestion checkpoints
+      tags:
+        - Ingestion
+      security: []
+      description: |
+        Reports the last fully committed ledger separately from the latest fetched ledger
+        from the network RPC.
+      responses:
+        "200":
+          description: Ingestion checkpoints
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IngestionCheckpoint"
+        "400":
+          description: Invalid request parameters
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+        "500":
+          description: Server error
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+
   /api/alerts:
     get:
       summary: List active alert conditions
@@ -2578,6 +2613,79 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /api/sandbox/{id}/export:
+    get:
+      summary: Export versioned sandbox scenario for CI
+      tags:
+        - Sandbox
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            example: "sandbox-abc123"
+      responses:
+        "200":
+          description: Versioned sandbox scenario with environment variable placeholders for secrets
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [schemaVersion, format, scenario, requiredEnv, ci]
+                properties:
+                  schemaVersion:
+                    type: string
+                    example: "1.0.0"
+                  format:
+                    type: string
+                    example: "soroban-sandbox-scenario"
+                  exportedAt:
+                    type: string
+                    format: date-time
+                  scenario:
+                    type: object
+                    required: [id, templateId]
+                    properties:
+                      id:
+                        type: string
+                      templateId:
+                        type: string
+                      files:
+                        type: object
+                      metadata:
+                        type: object
+                  requiredEnv:
+                    type: array
+                    items:
+                      type: string
+                    example: ["STELLAR_SECRET_KEY"]
+                  ci:
+                    type: object
+                    properties:
+                      runnable:
+                        type: boolean
+                      command:
+                        type: string
+        "400":
+          description: Invalid sandbox ID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Sandbox not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /api/sandboxes:
     get:
       summary: List sandbox sessions
@@ -4334,6 +4442,42 @@ paths:
         "400":
           description: error_class missing
 
+  /api/admin/replay/decoder:
+    post:
+      summary: Reprocess bounded ledger range with pinned decoder version (#1101)
+      security:
+        - AdminBearerAuth: []
+      description: |
+        Reprocesses a selected ledger range with pinned decoder version, progress tracking,
+        and duplicate protection against unbounded loads or duplicate rows.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [from, to, decoderVersion]
+              properties:
+                from:
+                  type: integer
+                  example: 1000
+                to:
+                  type: integer
+                  example: 1050
+                decoderVersion:
+                  type: string
+                  example: "native-sac@1.0.0"
+                dryRun:
+                  type: boolean
+                  default: false
+      responses:
+        "200":
+          description: Replay job details
+        "400":
+          description: Invalid ledger range or decoder version
+        "500":
+          description: Internal server error
+
   /api/admin/api-keys/{id}/signing-secret:
     post:
       summary: Issue a request-signing secret for an API key (#852)
@@ -4976,14 +5120,51 @@ components:
           type: number
           description: Most recent indexed ledger number
           example: 1234567
+        lastCommittedLedger:
+          type: number
+          nullable: true
+          description: Last fully committed ledger sequence
+          example: 1234567
+        latestFetchedLedger:
+          type: number
+          nullable: true
+          description: Latest ledger sequence fetched from RPC
+          example: 1234570
         lagSeconds:
           type: number
           description: Approximate seconds behind network
           example: 5
+        ledgerLag:
+          type: number
+          description: Difference between fetched ledger and indexed ledger
+          example: 3
         lastSyncAgo:
           type: number
           description: Seconds since last sync operation
           example: 3
+
+    IngestionCheckpoint:
+      type: object
+      properties:
+        lastCommittedLedger:
+          type: number
+          nullable: true
+          description: Last fully committed ledger sequence
+          example: 1234567
+        latestFetchedLedger:
+          type: number
+          nullable: true
+          description: Latest ledger sequence fetched from RPC
+          example: 1234570
+        ledgerLag:
+          type: number
+          description: Difference between fetched ledger and committed ledger
+          example: 3
+        updatedAt:
+          type: string
+          format: date-time
+          nullable: true
+          example: "2026-10-18T11:20:00.000Z"
 
     WorkerHealth:
       type: object

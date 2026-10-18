@@ -160,4 +160,88 @@ console.log(JSON.stringify(inputs.map((_, i) => i)));
       assert.equal(JSON.parse(result.stdout).submitted, 45);
     });
   });
+
+  describe("sandbox", () => {
+    it("should error on missing subcommand", () => {
+      const result = runCli(["sandbox"]);
+      assert.notEqual(result.status, 0);
+      assert.ok(result.stderr.includes("Subcommand required"));
+    });
+
+    it("should error when export has no id or file", () => {
+      const result = runCli(["sandbox", "export"]);
+      assert.notEqual(result.status, 0);
+      assert.ok(result.stderr.includes("Sandbox ID is required"));
+    });
+
+    it("should export versioned scenario file with scrubbed secrets and requiredEnv", () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cli-sandbox-"));
+      const inputFile = path.join(tmpDir, "sandbox.json");
+      const outFile = path.join(tmpDir, "scenario.json");
+
+      const rawSandbox = {
+        sandboxId: "test-sb",
+        templateId: "token",
+        files: {
+          "src/lib.rs": "fn init() {}",
+          "config.json": '{"secret": "SDJFK7Y7N4HQQWJDJQOQG7F5C5C7Z6ZPYB6C77R5KJJ3L5Z337J5H7O7"}',
+        },
+        metadata: {
+          apiKey: "my-secret-key-123",
+          author: "alice",
+        },
+      };
+      fs.writeFileSync(inputFile, JSON.stringify(rawSandbox));
+
+      const result = runCli(["sandbox", "export", "--file", inputFile, "--out", outFile, "--json"]);
+      assert.equal(result.status, 0, result.stderr);
+
+      const exported = JSON.parse(fs.readFileSync(outFile, "utf-8"));
+      assert.equal(exported.schemaVersion, "1.0.0");
+      assert.equal(exported.format, "soroban-sandbox-scenario");
+      assert.equal(exported.scenario.id, "test-sb");
+      assert.equal(exported.scenario.templateId, "token");
+
+      // Verify secrets scrubbed
+      assert.ok(!JSON.stringify(exported).includes("SDJFK7Y7N4HQQWJDJQOQG7F5C5C7Z6ZPYB6C77R5KJJ3L5Z337J5H7O7"));
+      assert.ok(!JSON.stringify(exported).includes("my-secret-key-123"));
+      assert.ok(exported.requiredEnv.includes("STELLAR_SECRET_KEY"));
+      assert.ok(exported.requiredEnv.includes("APIKEY"));
+    });
+
+    it("should fail running scenario in CI if required secrets are missing in environment", () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cli-sandbox-"));
+      const scenarioFile = path.join(tmpDir, "scenario.json");
+
+      const scenario = {
+        schemaVersion: "1.0.0",
+        format: "soroban-sandbox-scenario",
+        scenario: { id: "test-sb", templateId: "token", files: {}, metadata: {} },
+        requiredEnv: ["CI_STELLAR_SECRET"],
+      };
+      fs.writeFileSync(scenarioFile, JSON.stringify(scenario));
+
+      const result = runCli(["sandbox", "run", "--file", scenarioFile]);
+      assert.notEqual(result.status, 0);
+      assert.ok(result.stderr.includes("Missing required environment variables"));
+      assert.ok(result.stderr.includes("CI_STELLAR_SECRET"));
+    });
+
+    it("should succeed running scenario in CI when required secrets are supplied via environment", () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cli-sandbox-"));
+      const scenarioFile = path.join(tmpDir, "scenario.json");
+
+      const scenario = {
+        schemaVersion: "1.0.0",
+        format: "soroban-sandbox-scenario",
+        scenario: { id: "test-sb", templateId: "token", files: {}, metadata: {} },
+        requiredEnv: ["CI_STELLAR_SECRET"],
+      };
+      fs.writeFileSync(scenarioFile, JSON.stringify(scenario));
+
+      const result = runCli(["sandbox", "run", "--file", scenarioFile], { CI_STELLAR_SECRET: "mock_secret" });
+      assert.equal(result.status, 0, result.stderr);
+      assert.ok(result.stdout.includes("validated and runnable in CI"));
+    });
+  });
 });

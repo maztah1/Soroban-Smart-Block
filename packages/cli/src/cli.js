@@ -49,6 +49,8 @@ Commands:
   tail       Stream live events to the terminal
   submit     Submit events from a JSON file to the explorer contract in batches
              (requires the stellar CLI; --file, --explorer-id, --source, --network)
+  sandbox    Export or run sandbox scenarios for CI
+             (subcommands: export, run; --id, --out, --file)
   tui        Interactive live event browser (--contract, --filter, --profile, --no-color)
   help       Show this help
 
@@ -66,6 +68,8 @@ Examples:
   soroban-explorer contract CDA2...
   soroban-explorer search "swap"
   soroban-explorer tail --contract CDA2...
+  soroban-explorer sandbox export sb-123 --out scenario.json
+  soroban-explorer sandbox run --file scenario.json
   soroban-explorer tui --filter "fn:transfer !contract:CDA2" --profile testnet
   soroban-explorer events --json --limit 10
   soroban-explorer submit --file events.json --explorer-id CDA2... --source admin`;
@@ -99,7 +103,8 @@ function parseArgs(argv) {
       (arg === "--base-url" || arg === "--api-key" || arg === "--contract" ||
        arg === "--fn" || arg === "--limit" || arg === "--type" || arg === "--file" ||
        arg === "--explorer-id" || arg === "--source" || arg === "--network" ||
-       arg === "--filter" || arg === "--profile") &&
+       arg === "--filter" || arg === "--profile" || arg === "--id" || arg === "--out" ||
+       arg === "--scenario" || arg === "--format") &&
       i + 1 < argv.length
     ) {
       flags[arg.slice(2).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = argv[i + 1];
@@ -526,6 +531,169 @@ async function cmdSubmit(flags) {
 }
 
 // ── Main ──��──────────────────────────────────────────────────────────────
+// ── Sandbox scenario export & CI runner (#1099) ──────────────────────────
+
+export function sanitizeSecrets(obj) {
+  const requiredEnv = new Set();
+  const STELLAR_SECRET_PATTERN = /S[A-Z2-7]{55}/g;
+
+  function sanitizeValue(val, keyName = "") {
+    if (typeof val === "string") {
+      let result = val;
+      result = result.replace(STELLAR_SECRET_PATTERN, () => {
+        const envName = "STELLAR_SECRET_KEY";
+        requiredEnv.add(envName);
+        return `\${${envName}}`;
+      });
+
+      if (/secret|password|token|private[-_]?key|api[-_]?key/i.test(keyName)) {
+        if (!result.startsWith("${")) {
+          const envName = keyName.toUpperCase().replace(/[^A-Z0-9]/g, "_");
+          requiredEnv.add(envName);
+          return `\${${envName}}`;
+        }
+      }
+      return result;
+    } else if (Array.isArray(val)) {
+      return val.map((v) => sanitizeValue(v, keyName));
+    } else if (val !== null && typeof val === "object") {
+      const sanitized = {};
+      for (const [k, v] of Object.entries(val)) {
+        sanitized[k] = sanitizeValue(v, k);
+      }
+      return sanitized;
+    }
+    return val;
+  }
+
+  const sanitized = sanitizeValue(obj);
+  return { sanitized, requiredEnv: Array.from(requiredEnv) };
+}
+
+export function exportScenario(sandboxData) {
+  if (!sandboxData || typeof sandboxData !== "object") {
+    throw new Error("Invalid sandbox data: expected an object");
+  }
+  const sandboxId = sandboxData.sandbox_id || sandboxData.sandboxId;
+  const templateId = sandboxData.template_id || sandboxData.templateId || "default";
+  if (!sandboxId) {
+    throw new Error("Invalid sandbox data: missing sandboxId");
+  }
+
+  let files = sandboxData.files || {};
+  if (typeof files === "string") {
+    try {
+      files = JSON.parse(files);
+    } catch {
+      // keep as is
+    }
+  }
+
+  let metadata = sandboxData.metadata || {};
+  if (typeof metadata === "string") {
+    try {
+      metadata = JSON.parse(metadata);
+    } catch {
+      // keep as is
+    }
+  }
+
+  const { sanitized: sanitizedFiles, requiredEnv: envFromFiles } = sanitizeSecrets(files);
+  const { sanitized: sanitizedMeta, requiredEnv: envFromMeta } = sanitizeSecrets(metadata);
+
+  const requiredEnv = Array.from(new Set([...envFromFiles, ...envFromMeta]));
+
+  return {
+    schemaVersion: "1.0.0",
+    format: "soroban-sandbox-scenario",
+    exportedAt: new Date().toISOString(),
+    scenario: {
+      id: sandboxId,
+      templateId,
+      files: sanitizedFiles,
+      metadata: sanitizedMeta,
+    },
+    requiredEnv,
+    ci: {
+      runnable: true,
+      command: `soroban-explorer sandbox run --file scenario-${sandboxId}.json`,
+    },
+  };
+}
+
+async function cmdSandbox(baseUrl, apiKey, flags, positional) {
+  const subcommand = positional[1];
+  if (!subcommand) {
+    throw new Error("Subcommand required: export or run. Usage: soroban-explorer sandbox <export|run> [options]");
+  }
+
+  if (subcommand === "export") {
+    const sandboxId = positional[2] || flags.id;
+    if (!sandboxId && !flags.file) {
+      throw new Error("Sandbox ID is required for export. Usage: soroban-explorer sandbox export <id> [--out <file>]");
+    }
+
+    let rawData;
+    if (flags.file) {
+      const content = await fs.readFile(flags.file, "utf-8");
+      rawData = JSON.parse(content);
+    } else {
+      rawData = await apiRequest(baseUrl, `/sandbox/${encodeURIComponent(sandboxId)}`, apiKey);
+    }
+
+    const scenario = exportScenario(rawData);
+    const formatted = JSON.stringify(scenario, null, 2);
+
+    if (flags.out) {
+      await fs.writeFile(flags.out, formatted, "utf-8");
+      if (!flags.json) {
+        console.log(`${GREEN}✓ Scenario ${scenario.scenario.id} (version ${scenario.schemaVersion}) exported to ${flags.out}${RESET}`);
+        if (scenario.requiredEnv.length > 0) {
+          console.log(`${YELLOW}Required environment variables for CI: ${scenario.requiredEnv.join(", ")}${RESET}`);
+        }
+      } else {
+        outputJSON({ ok: true, out: flags.out, requiredEnv: scenario.requiredEnv });
+      }
+    } else {
+      if (flags.json) {
+        outputJSON(scenario);
+      } else {
+        console.log(formatted);
+      }
+    }
+  } else if (subcommand === "run") {
+    const filePath = flags.file || flags.scenario || positional[2];
+    if (!filePath) {
+      throw new Error("Scenario file is required for run. Usage: soroban-explorer sandbox run --file <scenario.json>");
+    }
+
+    const raw = await fs.readFile(filePath, "utf-8");
+    let scenario;
+    try {
+      scenario = JSON.parse(raw);
+    } catch (err) {
+      throw new Error(`Failed to parse scenario file: ${err.message}`);
+    }
+
+    if (!scenario || !scenario.schemaVersion || !scenario.scenario) {
+      throw new Error("Invalid scenario file: missing required schemaVersion or scenario definition");
+    }
+
+    const requiredEnv = Array.isArray(scenario.requiredEnv) ? scenario.requiredEnv : [];
+    const missing = requiredEnv.filter((v) => !process.env[v]);
+    if (missing.length > 0) {
+      throw new Error(`Missing required environment variables for CI execution: ${missing.join(", ")}. Secrets must be supplied via environment.`);
+    }
+
+    if (!flags.json) {
+      console.log(`${GREEN}✓ Scenario ${scenario.scenario.id} (version ${scenario.schemaVersion}) validated and runnable in CI with secrets from environment.${RESET}`);
+    } else {
+      outputJSON({ ok: true, scenarioId: scenario.scenario.id, schemaVersion: scenario.schemaVersion });
+    }
+  } else {
+    throw new Error(`Unknown sandbox subcommand: ${subcommand}. Valid subcommands: export, run`);
+  }
+}
 
 async function main() {
   const { positional, flags } = parseArgs(process.argv);
@@ -567,6 +735,9 @@ async function main() {
       case "submit":
         await cmdSubmit(flags);
         break;
+      case "sandbox":
+        await cmdSandbox(baseUrl, apiKey, flags, positional);
+        break;
       case "tui": {
         const { runTui } = await import("./tui/index.js");
         await runTui({ baseUrl, apiKey, flags, config });
@@ -583,4 +754,6 @@ async function main() {
   }
 }
 
-main();
+if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
+  main();
+}

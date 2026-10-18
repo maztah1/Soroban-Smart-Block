@@ -1443,6 +1443,24 @@ export function createApi({ logDestination, dbOverride } = {}) {
     res.json(getLoadShedderMetrics());
   });
 
+  // Ingestion checkpoints endpoint (#1100): reports last fully committed ledger
+  // separately from the latest fetched ledger.
+  app.get("/api/ingestion/checkpoints", async (req, res) => {
+    try {
+      if (req.query && Object.keys(req.query).length > 0) {
+        const allowedParams = new Set(["network"]);
+        const invalidParams = Object.keys(req.query).filter((k) => !allowedParams.has(k));
+        if (invalidParams.length > 0) {
+          return res.status(400).json({ error: `Invalid query parameters: ${invalidParams.join(", ")}` });
+        }
+      }
+      const checkpoint = await db.getIngestionCheckpoint();
+      res.json(checkpoint);
+    } catch (e) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
   // Public status page data (issue #758): current health + rolling uptime
   // history, backed by the periodic samples uptimeRecorder.js writes.
   app.get("/api/status/history", async (req, res) => {
@@ -2477,6 +2495,81 @@ export function createApi({ logDestination, dbOverride } = {}) {
       const { rows } = await db.query("SELECT * FROM sandboxes WHERE sandbox_id = $1", [req.params.id]);
       if (!rows[0]) return res.status(404).json({ error: "Not found" });
       res.json(rows[0]);
+    } catch (e) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // Command-line export for sandbox scenarios (#1099): exports versioned scenario files
+  // runnable in CI with secrets replaced by environment variable placeholders.
+  app.get("/api/sandbox/:id/export", async (req, res) => {
+    try {
+      const sandboxId = req.params.id?.trim();
+      if (!sandboxId) {
+        return res.status(400).json({ error: "Sandbox ID is required" });
+      }
+      const { rows } = await db.query("SELECT * FROM sandboxes WHERE sandbox_id = $1", [sandboxId]);
+      if (!rows[0]) return res.status(404).json({ error: "Sandbox not found" });
+
+      const row = rows[0];
+      let files = row.files || {};
+      if (typeof files === "string") {
+        try { files = JSON.parse(files); } catch {}
+      }
+      let metadata = row.metadata || {};
+      if (typeof metadata === "string") {
+        try { metadata = JSON.parse(metadata); } catch {}
+      }
+
+      const requiredEnv = new Set();
+      const STELLAR_SECRET_PATTERN = /S[A-Z2-7]{55}/g;
+
+      function sanitizeValue(val, keyName = "") {
+        if (typeof val === "string") {
+          let result = val.replace(STELLAR_SECRET_PATTERN, () => {
+            const envName = "STELLAR_SECRET_KEY";
+            requiredEnv.add(envName);
+            return `\${${envName}}`;
+          });
+          if (/secret|password|token|private[-_]?key|api[-_]?key/i.test(keyName)) {
+            if (!result.startsWith("${")) {
+              const envName = keyName.toUpperCase().replace(/[^A-Z0-9]/g, "_");
+              requiredEnv.add(envName);
+              return `\${${envName}}`;
+            }
+          }
+          return result;
+        } else if (Array.isArray(val)) {
+          return val.map((v) => sanitizeValue(v, keyName));
+        } else if (val !== null && typeof val === "object") {
+          const sanitized = {};
+          for (const [k, v] of Object.entries(val)) {
+            sanitized[k] = sanitizeValue(v, k);
+          }
+          return sanitized;
+        }
+        return val;
+      }
+
+      const sanitizedFiles = sanitizeValue(files);
+      const sanitizedMetadata = sanitizeValue(metadata);
+
+      res.json({
+        schemaVersion: "1.0.0",
+        format: "soroban-sandbox-scenario",
+        exportedAt: new Date().toISOString(),
+        scenario: {
+          id: row.sandbox_id,
+          templateId: row.template_id,
+          files: sanitizedFiles,
+          metadata: sanitizedMetadata,
+        },
+        requiredEnv: Array.from(requiredEnv),
+        ci: {
+          runnable: true,
+          command: `soroban-explorer sandbox run --file scenario-${row.sandbox_id}.json`,
+        },
+      });
     } catch (e) {
       res.status(500).json({ error: e.message });
     }

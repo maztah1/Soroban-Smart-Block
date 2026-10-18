@@ -29,7 +29,7 @@ export const decodeLatency = new Histogram({
 export const rpcErrors = new Counter({
   name: "soroban_rpc_errors_total",
   help: "Total RPC errors encountered by the indexer",
-  labelNames: ["type"],
+  labelNames: ["type", "classification"],
   registers: [registry],
 });
 

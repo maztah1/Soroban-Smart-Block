@@ -25,3 +25,12 @@ export async function diffAgainstProduction({ rows, db, from, to }) {
   const production = await db.getReplayRows(from, to);
   return diffRows(rows, production, ["ledger", "tx_hash", "contract_id", "id"]);
 }
+
+export {
+  runBoundedDecoderReplay,
+  validateReplayRange,
+  validateDecoderVersion,
+  getReplayJob,
+  listReplayJobs,
+  MAX_REPLAY_WINDOW_LEDGERS,
+} from "./boundedReplay.js";

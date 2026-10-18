@@ -28,6 +28,7 @@ import { Router } from "express";
 import { adminAuthMiddleware } from "../admin/adminAuth.js";
 import { listKeys, createKey, updateKey, deleteKey, rotateKey, getKeyUsage } from "../admin/keyManager.js";
 import { db, pool } from "../db.js";
+import { runBoundedDecoderReplay, getReplayJob, listReplayJobs } from "../replay/replay.js";
 import { getActiveAlerts, resolveAlert } from "../alertManager.js";
 import { createSigningSecret } from "../auth/requestSigning.js";
 import {
@@ -1066,6 +1067,43 @@ export default function registerAdminRoutes(app) {
     } catch (e) {
       return res.status(500).json({ error: e.message });
     }
+  });
+
+  // ── Bounded Decoder Replay (#1101) ────────────────────────────────────────
+  // Reprocess a selected ledger range with pinned decoder version, progress,
+  // and duplicate protection.
+  router.post("/replay/decoder", async (req, res) => {
+    try {
+      const { from, to, decoderVersion, dryRun } = req.body ?? {};
+      if (from == null || to == null) {
+        return res.status(400).json({ error: "from and to ledger sequences are required" });
+      }
+      if (!decoderVersion) {
+        return res.status(400).json({ error: "decoderVersion is required" });
+      }
+      const job = await runBoundedDecoderReplay({
+        from,
+        to,
+        decoderVersion,
+        dryRun: Boolean(dryRun),
+      });
+      return res.status(200).json({ ok: true, job });
+    } catch (e) {
+      const status = e.message.includes("Invalid") || e.message.includes("exceeds") ? 400 : 500;
+      return res.status(status).json({ error: e.message });
+    }
+  });
+
+  router.get("/replay/decoder/status/:jobId", (req, res) => {
+    const job = getReplayJob(req.params.jobId);
+    if (!job) {
+      return res.status(404).json({ error: `Replay job ${req.params.jobId} not found` });
+    }
+    return res.json({ ok: true, job });
+  });
+
+  router.get("/replay/decoder/jobs", (_req, res) => {
+    return res.json({ ok: true, jobs: listReplayJobs() });
   });
 
   // Mount the router under /api/admin

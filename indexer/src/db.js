@@ -146,6 +146,49 @@ export const db = {
     return rows[0] ? Number(rows[0].value) : 0;
   },
 
+  // ── Ingestion Checkpoints (#1100) ─────────────────────────────
+  async saveIngestionCheckpoint({ lastCommittedLedger = null, latestFetchedLedger = null } = {}) {
+    if (lastCommittedLedger !== null && lastCommittedLedger !== undefined) {
+      const committed = Number(lastCommittedLedger);
+      if (!Number.isInteger(committed) || committed < 0) {
+        throw new Error("lastCommittedLedger must be a non-negative integer or null");
+      }
+      await this.saveDaemonState("last_committed_ledger", committed);
+      await this.saveDaemonState("last_indexed_ledger", committed);
+    }
+    if (latestFetchedLedger !== null && latestFetchedLedger !== undefined) {
+      const fetched = Number(latestFetchedLedger);
+      if (!Number.isInteger(fetched) || fetched < 0) {
+        throw new Error("latestFetchedLedger must be a non-negative integer or null");
+      }
+      await this.saveDaemonState("latest_fetched_ledger", fetched);
+    }
+  },
+
+  async getIngestionCheckpoint() {
+    const { rows } = await pool.query(
+      "SELECT key, value FROM daemon_state WHERE network = $1 AND key IN ('last_committed_ledger', 'latest_fetched_ledger', 'last_indexed_ledger')",
+      [getIndexerNetwork()],
+    );
+    const map = new Map(rows.map((r) => [r.key, r.value]));
+    const committedVal = map.get("last_committed_ledger") ?? map.get("last_indexed_ledger");
+    const fetchedVal = map.get("latest_fetched_ledger");
+
+    const lastCommittedLedger = committedVal != null ? Number(committedVal) : null;
+    const latestFetchedLedger = fetchedVal != null ? Number(fetchedVal) : lastCommittedLedger;
+    const ledgerLag =
+      latestFetchedLedger != null && lastCommittedLedger != null
+        ? Math.max(0, latestFetchedLedger - lastCommittedLedger)
+        : 0;
+
+    return {
+      lastCommittedLedger,
+      latestFetchedLedger,
+      ledgerLag,
+      updatedAt: new Date().toISOString(),
+    };
+  },
+
   // ── ledger reorganization state ───────────────────────────────
   async recordLedgerHash(ledger, hash) {
     await pool.query(

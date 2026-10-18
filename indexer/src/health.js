@@ -24,7 +24,15 @@ const INDEXER_LAG_THRESHOLD_SECONDS =
   Number.parseInt(process.env.INDEXER_LAG_THRESHOLD_SECONDS ?? "120", 10) || 120;
 
 // ── Health check state ────────────────────────────────────────────────────────
-let _indexerStatus = { healthy: true, lastLedger: 0, lastSync: Date.now(), lagSeconds: 0, ledgerLag: 0 };
+let _indexerStatus = {
+  healthy: true,
+  lastLedger: 0,
+  lastCommittedLedger: 0,
+  latestFetchedLedger: 0,
+  lastSync: Date.now(),
+  lagSeconds: 0,
+  ledgerLag: 0,
+};
 let _workerStatus = { healthy: true, errors: 0, lastRun: Date.now() };
 let _dlqDepth = 0;
 
@@ -74,12 +82,22 @@ export function setRedisClient(client) {
 /**
  * Update indexer health status (called from main daemon)
  */
-export function updateIndexerStatus(ledger, lagSeconds, ledgerLag = 0) {
+export function updateIndexerStatus(ledger, lagSeconds, ledgerLag = 0, latestFetchedLedger = null) {
   const normalizedLag = Number.isFinite(Number(lagSeconds)) ? Number(lagSeconds) : 0;
   const normalizedLedgerLag = Number.isFinite(Number(ledgerLag)) ? Number(ledgerLag) : 0;
+  const committed = ledger != null && Number.isFinite(Number(ledger)) ? Number(ledger) : null;
+  const fetched =
+    latestFetchedLedger != null && Number.isFinite(Number(latestFetchedLedger))
+      ? Number(latestFetchedLedger)
+      : committed != null && normalizedLedgerLag >= 0
+        ? committed + normalizedLedgerLag
+        : committed;
+
   _indexerStatus = {
     healthy: normalizedLag < INDEXER_LAG_THRESHOLD_SECONDS,
-    lastLedger: ledger,
+    lastLedger: committed,
+    lastCommittedLedger: committed,
+    latestFetchedLedger: fetched,
     lastSync: Date.now(),
     lagSeconds: normalizedLag,
     ledgerLag: normalizedLedgerLag,
@@ -217,6 +235,8 @@ function checkIndexer() {
   return {
     status: _indexerStatus.healthy && !stale ? "healthy" : "unhealthy",
     lastLedger: _indexerStatus.lastLedger,
+    lastCommittedLedger: _indexerStatus.lastCommittedLedger,
+    latestFetchedLedger: _indexerStatus.latestFetchedLedger,
     lagSeconds: _indexerStatus.lagSeconds,
     ledgerLag: _indexerStatus.ledgerLag,
     lastSyncAgo: Math.floor(timeSinceLastSync / 1000),

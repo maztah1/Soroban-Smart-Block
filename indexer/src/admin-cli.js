@@ -81,6 +81,26 @@ async function runReplay(args) {
   console.log(JSON.stringify(output, null, 2));
 }
 
+async function runDecoderReplay(args) {
+  const from = Number(option(args, "--from"));
+  const to = Number(option(args, "--to", from));
+  const decoderVersion = option(args, "--version") || option(args, "--decoder-version");
+  if (!Number.isInteger(from) || !Number.isInteger(to) || from > to) {
+    throw new Error("replay-decoder requires valid --from and --to ledger numbers");
+  }
+  if (!decoderVersion) {
+    throw new Error("replay-decoder requires --version <decoder@version>");
+  }
+  const { runBoundedDecoderReplay } = await import("./replay/replay.js");
+  const job = await runBoundedDecoderReplay({
+    from,
+    to,
+    decoderVersion,
+    dryRun: args.includes("--dry-run"),
+  });
+  console.log(JSON.stringify(job, null, 2));
+}
+
 // ── Commands ───────────────────────────────────────────────────────────────
 
 async function listKeys() {
@@ -198,6 +218,7 @@ async function main() {
     console.log("  npm run admin -- keys rotate <key-id>");
     console.log("  npm run admin -- integrity-check");
     console.log("  npm run admin -- replay --from X --to Y --db ephemeral [--diff prod]");
+    console.log("  npm run admin -- replay-decoder --from X --to Y --version <ver> [--dry-run]");
     process.exit(0);
   }
 
@@ -206,6 +227,8 @@ async function main() {
   try {
     if (command === "replay") {
       await runReplay(args.slice(1));
+    } else if (command === "replay-decoder") {
+      await runDecoderReplay(args.slice(1));
     } else if (!ADMIN_SECRET) {
       throw new Error("ADMIN_SECRET environment variable is not set");
     } else if (command === "keys") {

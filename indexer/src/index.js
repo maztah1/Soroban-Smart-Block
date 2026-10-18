@@ -24,7 +24,7 @@ import { startAbiSync } from "./githubAbiSync.js";
 import { seedBuiltinAbis } from "./abiSeeder.js";
 import { startContractVerifier, recordOnChainHash } from "./contractVerifier.js";
 import { startQueryJobMaintenance } from "./jobs/queryJobs.js";
-import { withRetry } from "./rpcRetry.js";
+import { withRetry, classifyRpcError } from "./rpcRetry.js";
 import { isHighBloatRisk } from "./bloatDetector.js";
 import { detectUpgrade } from "./upgradeDetector.js";
 import { classifyStorageWrites } from "./storageTierClassifier.js";
@@ -687,7 +687,7 @@ async function runIngest(server) {
       gapRecordLedger(polledFrom);
       const lagSeconds = Math.floor((Date.now() - polledFrom * 5000) / 1000); // approximate lag
       const ledgerLag = Math.max(0, latestLedger - polledFrom);
-      updateIndexerStatus(polledFrom, lagSeconds, ledgerLag);
+      updateIndexerStatus(polledFrom, lagSeconds, ledgerLag, latestLedger);
       indexerLagLedgers.set(ledgerLag);
 
       assertLeadership();
@@ -722,12 +722,52 @@ async function runIngest(server) {
       _cursor = latestLedger + 1;
       await db.saveCursor(_cursor);
       await db.saveLastIndexedLedger(latestLedger);
+      await db.saveIngestionCheckpoint({
+        lastCommittedLedger: latestLedger,
+        latestFetchedLedger: latestLedger,
+      }).catch((e) => logger.warn(`[checkpoint] save failed: ${e.message}`));
+      updateIndexerStatus(latestLedger, 0, 0, latestLedger);
     } catch (err) {
       if (err.code === "LEADERSHIP_LOST") {
         logger.info("[leaderElection] interrupted ledger work; cursor was not advanced");
       } else {
-        logger.error({ err: err.message, ledger: _cursor }, "indexer error");
-        rpcErrors.inc({ type: err.code ?? "unknown" });
+        const classification = classifyRpcError(err);
+        logger.error(
+          {
+            err: err.message,
+            ledger: _cursor,
+            classification: classification.classification,
+            reason: classification.reason,
+          },
+          "indexer error",
+        );
+        rpcErrors.inc({ type: classification.reason, classification: classification.classification });
+
+        if (classification.classification === "permanent") {
+          // Route permanent failure to operator workflows:
+          // 1. DLQ enqueue for operator inspection and manual replay/quarantine
+          await enqueue(
+            {
+              kind: "rpc_permanent_failure",
+              ledger: _cursor,
+              error: err.message,
+              reason: classification.reason,
+              code: classification.code,
+              status: classification.status,
+              timestamp: new Date().toISOString(),
+            },
+            err,
+          ).catch((e) => logger.warn(`[dlq] failed to enqueue permanent RPC failure: ${e.message}`));
+
+          // 2. Alert operators immediately
+          await alertManager
+            .fireAlert(
+              alertManager.ALERT_CONDITIONS.RPC_PERMANENT_FAILURE,
+              `Permanent RPC failure at ledger ${_cursor}: ${err.message}`,
+            )
+            .catch(() => {});
+        }
+
         await alertManager.checkRpcHealth(false);
       }
     }
